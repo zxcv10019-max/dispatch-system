@@ -3754,7 +3754,7 @@ function showPage(pageId){
   document.getElementById(pageId).classList.add("active");
   document.querySelectorAll(".tabs button").forEach(b=>b.classList.remove("active"));
   if(pageId==="schedulePage")document.getElementById("tabSchedule").classList.add("active");
-  if(pageId==="customerPage")document.getElementById("tabCustomer").classList.add("active");
+  if(pageId==="customerPage"){document.getElementById("tabCustomer").classList.add("active");renderCustomers();}
   if(pageId==="listPage"){document.getElementById("tabList").classList.add("active");renderJobList();}
   if(pageId==="repairPage"){
     const tb=document.getElementById("tabRepair");
@@ -6109,8 +6109,8 @@ updateCustomerCodeList();
 enableDragScroll();
 renderSchedule();
 if(typeof lpTypeChange==='function') lpTypeChange();
-renderCustomers();
-renderJobList();
+if(document.getElementById('customerPage')?.classList.contains('active'))renderCustomers();
+if(document.getElementById('listPage')?.classList.contains('active'))renderJobList();
 
 // ===== 後台管理系統 =====
 let adminLogs = []; // 本地快取的日誌
@@ -8702,7 +8702,21 @@ dialog.cfUsage header,dialog.cfUsage footer,dialog.cfUsage .cfUsageSum,dialog.cf
 dialog.cfUsage header{background:#19344e;color:white}
 dialog.cfUsage header strong{font-size:18px;letter-spacing:.5px}
 dialog.cfUsage header span{font-size:13px;margin-left:12px;color:#d3e4ee}
-dialog.cfUsage .cfUsageTools input{flex:1;width:140px;min-width:80px;max-width:325px}
+dialog.cfUsage .cfUsageTools input{flex:1;width:140px;min-width:80px;max-width:none}
+body :is(#cfDialog,#cartridgePage) dialog.cfUsage .cfUsageTools{gap:8px;flex-wrap:wrap}
+body :is(#cfDialog,#cartridgePage) dialog.cfUsage .cfUsagePeriod{display:flex;align-items:center;gap:4px}
+body :is(#cfDialog,#cartridgePage) dialog.cfUsage .cfUsagePeriod select{min-width:115px!important;width:auto!important;cursor:pointer}
+body :is(#cfDialog,#cartridgePage) dialog.cfUsage .cfUsagePeriod button{width:34px!important;padding:0!important;font-size:21px!important;line-height:1!important}
+body dialog.cfUsage header>div{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+body dialog.cfUsage header button{flex:none}
+@media(max-width:555px){
+ body :is(#cfDialog,#cartridgePage) dialog.cfUsage .cfUsageTools{padding:10px 14px}
+ body :is(#cfDialog,#cartridgePage) dialog.cfUsage .cfUsageTools input{flex-basis:100%;order:3}
+ body :is(#cfDialog,#cartridgePage) dialog.cfUsage .cfUsagePeriod{flex:1}
+ body :is(#cfDialog,#cartridgePage) dialog.cfUsage .cfUsagePeriod select{min-width:96px!important;flex:1;padding:5px!important}
+ body :is(#cfDialog,#cartridgePage) dialog.cfUsage .cfUsagePeriod button{width:29px!important}
+ body :is(#cfDialog,#cartridgePage) dialog.cfUsage .cfUsageTools [data-csv]{padding:5px 8px!important}
+}
 dialog.cfUsage .cfUsageSum{justify-content:flex-start;flex-wrap:wrap;gap:15px;padding:0 18px 12px;color:#48637a}
 dialog.cfUsage .cfUsageScroll{overflow:auto;max-height:56dvh;overscroll-behavior:contain}
 body dialog.cfUsage .cfUsageScroll table{table-layout:fixed!important;width:100%!important;border-spacing:0;border-collapse:separate!important;min-width:414px!important;font-size:14px!important;box-shadow:none;margin:0}
@@ -8788,7 +8802,7 @@ body #cartridgePage #cartridgeTable td:nth-child(12) button{margin:2px;white-spa
 </div></details>
 </div>
 <section class="cfArea cfBar" id="cfLiveBar" aria-label="篩選換芯名單">
- <div class="cfPeriod"><button type="button" data-back title="上一個有資料的月份" aria-label="上一個月">‹</button><select id="cartridgeMonthFilter" aria-label="預計月份" onchange="this.dataset.chosen=1;cartridgeSelectedKeys={};renderCartridgeTable()"><option value="">全部月份</option></select><button type="button" data-forward title="下一個有資料的月份" aria-label="下一個月">›</button><button type="button" data-now>本月</button><button type="button" data-all>全部月份</button></div>
+ <div class="cfPeriod"><button type="button" data-back title="上一個有資料的月份" aria-label="上一個月">‹</button><select id="cartridgeMonthFilter" aria-label="預計月份" onchange="this.dataset.chosen=1;cartridgeSelectedKeys={};renderCartridgeTable({onlyFilter:true})"><option value="">全部月份</option></select><button type="button" data-forward title="下一個有資料的月份" aria-label="下一個月">›</button><button type="button" data-now>本月</button><button type="button" data-all>全部月份</button></div>
  <label class="cfFind"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10" cy="10" r="7"/><path d="M15 15L21 21"/></svg><input type="search" autocomplete="off" id="cfLiveQuery" placeholder="搜尋客編、姓名、電話或地址" aria-label="搜尋客戶" title="空格可組合條件，逗號可同時查多位客戶"></label>
  <div id="cfLiveTools" hidden></div><button type="button" data-clear title="清除搜尋、品項與狀態，保留目前月份">清除篩選</button>
  </section>
@@ -9199,6 +9213,31 @@ function describe(st){
 
 
 document.addEventListener('click',e=>{const d=$('cfManage');if(d.open&&(!d.contains(e.target)||e.target.closest('button')))d.open=false})
+// Count by customer and due month so a booking in another month cannot mark this group as booked.
+function usageGroups(st){
+ if(st===snap){
+  const test=finder($('cfQuery').value)
+  return people.filter(({a})=>(!snap.status||a[3]===snap.status)&&(!test||test([a[1],a[2],a[8],a[9]])))
+ }
+ const idx=new Map((typeof customers!=='undefined'&&Array.isArray(customers)?customers:[]).map(c=>[text(c.customerNo),c]))
+ const groups=Object.create(null)
+ for(const [i,r] of (cfProjection?.projected||[]).entries()){
+  if(!validCycle(r)||r._excluded||!r._nextYear||Number(r._nextYear)<2026)continue
+  const code=r.客戶編號||('__'+i),k=ym(r)+'|'+code
+  if(!groups[k]){
+   const c=idx.get(text(code))
+   groups[k]={rows:[],客戶編號:code,客戶全稱:r.客戶全稱,地址:c?.deliveryAddress||r.地址||'',電話:c?.mobile||r.電話||''}
+  }
+  groups[k].rows.push({r,i})
+ }
+ const result=[]
+ for(const k of narrow(Object.keys(groups),groups,idx)){
+  const g=groups[k],rows=g.rows.map(x=>x.r)
+  const status=groupManualStatus(g.rows)||(rows.some(r=>r._jobId)?'arranged':((contactLogs[g.客戶編號]||[]).length||rows.some(contacted))?'contacted':'uncontacted')
+  if(!cartridgeStatusFilter||cartridgeStatusFilter===status)result.push({rows,booked:status==='arranged'})
+ }
+ return result
+}
 function stock(box,st,groups,refresh,catalog){
 
  box.hidden=false;
@@ -9215,44 +9254,77 @@ function stock(box,st,groups,refresh,catalog){
  box.querySelector('[data-usage]').onclick=()=>{
   const dlg=document.createElement('dialog')
   dlg.className='cfArea cfUsage';dlg.setAttribute('aria-label','濾芯用量表')
-  const month=$(st===snap?'cfMonth':'cartridgeMonthFilter').value||'全部月份'
-  const status=st===snap?snap.status:({arranged:'已約',contacted:'已接觸未約',uncontacted:'尚未接觸'}[cartridgeStatusFilter]||'')
-  const title=month+(status?'　'+status:'')
-  dlg.innerHTML='<header><div><strong>濾芯用量表</strong><span>'+esc(title)+'</span></div><button type="button" data-close>關閉</button></header><div class="cfFlex cfUsageTools"><input type="search" aria-label="搜尋濾芯名稱" placeholder="搜尋濾芯名稱" autofocus><button type="button" data-csv>匯出用量</button></div><div class="cfUsageSum" aria-live="polite"></div><div class="cfUsageScroll"><table><thead><tr><th>濾芯名稱</th><th>單位</th><th>需求數量</th><th>已約</th><th>未約</th></tr></thead><tbody></tbody></table></div><footer>點選品名即可篩選客戶。數量依目前名單加總，匯出時按月份分列。</footer>'
+  const sourceMonth=$(st===snap?'cfMonth':'cartridgeMonthFilter')
+  const title=describe(st)
+  dlg.innerHTML='<header><div><strong>濾芯用量表</strong><span>'+esc(title)+'</span></div><button type="button" data-close>關閉</button></header><div class="cfFlex cfUsageTools"><div class="cfUsagePeriod"><button type="button" data-um-prev aria-label="上一個有資料的月份" title="上一個有資料的月份">‹</button><select data-um aria-label="濾芯用量月份"></select><button type="button" data-um-next aria-label="下一個有資料的月份" title="下一個有資料的月份">›</button></div><input type="search" aria-label="搜尋濾芯名稱" placeholder="搜尋濾芯名稱" autofocus><button type="button" data-csv>匯出用量</button></div><div class="cfUsageSum" aria-live="polite"></div><div class="cfUsageScroll"><table><thead><tr><th>濾芯名稱</th><th>單位</th><th>需求數量</th><th>已約</th><th>未約</th></tr></thead><tbody></tbody></table></div><footer>點選品名可查看所選月份的客戶。直接關閉會保留原名單的月份。</footer>'
   const find=q=>dlg.querySelector(q)
-  const data=new Map, monthly=new Map
-  for(const g of filtered)for(const r of g.rows){
-   const id=sku(r),n=qty(r),m=ym(r)
+  const picker=find('[data-um]'),prev=find('[data-um-prev]'),next=find('[data-um-next]')
+  for(const o of sourceMonth.options)picker.add(new Option(o.value||'全部月份',o.value))
+  picker.value=sourceMonth.value
+  const byMonth=new Map()
+  for(const g of usageGroups(st))for(const r of g.rows){
+   const id=sku(r),m=ym(r)
    if(st.filter&&id!==st.filter)continue
-   if(!data.has(id))data.set(id,{total:0,booked:0})
-   let rec=data.get(id);rec.total+=n;if(g.booked)rec.booked+=n
-   if(!monthly.has(m+id))monthly.set(m+id,[m,item(r),unit(r),0,0,0])
-   const t=monthly.get(m+id);t[3]+=n;t[g.booked?4:5]+=n
+   if(!byMonth.has(m))byMonth.set(m,new Map())
+   const bucket=byMonth.get(m)
+   if(!bucket.has(id))bucket.set(id,[m,item(r),unit(r),0,0,0])
+   const a=bucket.get(id),n=qty(r)
+   a[3]+=n;a[g.booked?4:5]+=n
+  }
+  let data,monthly,items
+  const recalc=()=>{
+   const m=picker.value
+   prev.disabled=picker.selectedIndex<=1
+   next.disabled=picker.selectedIndex>=picker.options.length-1
+   data=new Map();monthly=[]
+   for(const [key,bucket] of byMonth){
+    if(m&&key!==m)continue
+    for(const [id,a] of bucket){
+     monthly.push(a)
+     if(!data.has(id))data.set(id,{id,label:a[1],unit:a[2],total:0,booked:0})
+     const rec=data.get(id);rec.total+=a[3];rec.booked+=a[4]
+    }
+   }
+   items=Array.from(data.values()).sort((a,b)=>(b.unit==='支')-(a.unit==='支')||b.total-a.total||a.label.localeCompare(b.label,'zh-Hant'))
+   paint()
   }
   const query=()=>find('input').value.toLowerCase().trim()
   const paint=()=>{
    const q=query(),overall=new Map
-   const rows=ar.filter(a=>data.has(a.id)&&a.label.toLowerCase().includes(q))
+   const rows=items.filter(a=>a.label.toLowerCase().includes(q))
    find('tbody').innerHTML=rows.map(a=>{
     const v=data.get(a.id)
     overall.set(a.unit,(overall.get(a.unit)||0)+v.total)
-    return '<tr><td><button type="button" data-sku="'+ids.indexOf(a.id)+'">'+esc(a.label)+'</button></td><td>'+esc(a.unit)+'</td><td>'+v.total+'</td><td>'+v.booked+'</td><td>'+(v.total-v.booked)+'</td></tr>'
+    return '<tr><td><button type="button" data-sku="'+items.indexOf(a)+'">'+esc(a.label)+'</button></td><td>'+esc(a.unit)+'</td><td>'+v.total+'</td><td>'+v.booked+'</td><td>'+(v.total-v.booked)+'</td></tr>'
    }).join('')||'<tr><td colspan="5" style="text-align:center">沒有符合的品項</td></tr>'
    find('.cfUsageSum').innerHTML='<span>'+rows.length+' 項</span><b class="cfTotal">'+Array.from(overall,([u,n])=>n+(u?' '+esc(u):'')).join('　')+'</b>'
    find('[data-csv]').disabled=!rows.length
    find('.cfUsageScroll').scrollTop=0
   }
+  picker.onchange=recalc
+  prev.onclick=()=>{if(!prev.disabled){picker.selectedIndex--;recalc()}}
+  next.onclick=()=>{if(!next.disabled){picker.selectedIndex++;recalc()}}
   find('input').oninput=paint
-  find('[data-csv]').onclick=()=>csv('濾芯用量',[['預計月份','濾芯名稱','單位','需求數量','已約數量','未約數量'],...Array.from(monthly.values()).filter(a=>a[1].toLowerCase().includes(query())).sort((a,b)=>a[0].localeCompare(b[0])||b[3]-a[3])])
+  find('[data-csv]').onclick=()=>csv('濾芯用量_'+(picker.value.replace('/','-')||'全部月份'),[['預計月份','濾芯名稱','單位','需求數量','已約數量','未約數量'],...monthly.filter(a=>a[1].toLowerCase().includes(query())).sort((a,b)=>a[0].localeCompare(b[0])||b[3]-a[3])])
   find('[data-close]').onclick=()=>dlg.close()
-  find('tbody').onclick=e=>{const b=e.target.closest('button[data-sku]');if(!b)return;dlg.close();set(b.dataset.sku)}
+  find('tbody').onclick=e=>{
+   const b=e.target.closest('button[data-sku]');if(!b)return
+   const selected=items[Number(b.dataset.sku)]
+   if(!selected)return
+   dlg.close()
+   st.filter=selected.id;st.p=0
+   if(sourceMonth.value===picker.value){refresh();return}
+   sourceMonth.value=picker.value
+   sourceMonth.dispatchEvent(new Event('change',{bubbles:true}))
+  }
   dlg.onclose=()=>dlg.remove()
-  box.appendChild(dlg);paint();dlg.showModal()
+  box.appendChild(dlg);recalc();dlg.showModal()
  }
  return filtered
 }
 function panel(groups,keys,booked,catalog){
- let selected=stock($('cfLiveTools'),live,keys.map(k=>({k,booked:booked.includes(k),rows:groups[k].rows.map(i=>i.r)})),()=>window.renderCartridgeTable({onlyFilter:true}),catalog)
+ const bookedSet=new Set(booked)
+ let selected=stock($('cfLiveTools'),live,keys.map(k=>({k,booked:bookedSet.has(k),rows:groups[k].rows.map(i=>i.r)})),()=>window.renderCartridgeTable({onlyFilter:true}),catalog)
  return selected.map(g=>g.k)
 }
 function fromDetail(a){
@@ -9666,7 +9738,23 @@ window.setCartridgeStatusOverride = async function(custKey, value){
 };
 
 
-let cfProjection=null;
+let cfProjection=null,cfMoreObserver=null,cfVisibleKeys=[],cfPhones=[]
+const cfAddressOrder=new Intl.Collator('zh-Hant')
+const cleanPhone=value=>String(value||'').replace(/(?:_x000[Dd]_|[\r\n])+/g,'、').trim()
+function resetLazyList(){
+ cfMoreObserver?.disconnect();cfMoreObserver=null
+ document.getElementById('cfNextBatch')?.remove()
+ cfVisibleKeys=[];cfPhones=[]
+}
+function refreshCheckState(){
+ const head=document.getElementById('cartridgeSelectAllChk')
+ if(!head)return
+ const n=cfVisibleKeys.reduce((n,k)=>n+(cartridgeSelectedKeys[k]?1:0),0)
+ head.checked=n>0&&n===cfVisibleKeys.length
+ head.indeterminate=n>0&&n<cfVisibleKeys.length
+ head.disabled=!cfVisibleKeys.length
+}
+
 window.renderCartridgeTable = function(options){
   const reuse=options?.onlyFilter===true&&cfProjection&&cfProjection.data===cartridgeData&&cfProjection.jobs===jobs&&cfProjection.length===cartridgeData.length;
   if(!reuse&&typeof repairCartridgeNextDates==='function') repairCartridgeNextDates();
@@ -9675,6 +9763,7 @@ window.renderCartridgeTable = function(options){
   var statusEl = document.getElementById('cartridgeStatus');
   if(!t) return;
 
+  resetLazyList()
   if(!reuse)updateCartridgeMonthOptions();
   CF.live.sync();
   if(!cartridgeData.length){
@@ -9727,7 +9816,7 @@ window.renderCartridgeTable = function(options){
     var addrB = String(grouped[kb].地址||'').trim();
     if(!addrA && addrB) return 1;
     if(addrA && !addrB) return -1;
-    if(addrA !== addrB) return addrA.localeCompare(addrB, 'zh-Hant');
+    if(addrA !== addrB) return cfAddressOrder.compare(addrA,addrB);
     if(typeof compareCustomerCode==='function') return compareCustomerCode(grouped[ka].客戶編號, grouped[kb].客戶編號);
     return String(grouped[ka].客戶編號||'').localeCompare(String(grouped[kb].客戶編號||''));
   });
@@ -9797,12 +9886,14 @@ window.renderCartridgeTable = function(options){
   }
 
   displayOrder=CF.panel(grouped,displayOrder,arrangedKeys,productScope);
+  cfVisibleKeys=displayOrder
+  cfPhones=[...new Set(displayOrder.map(k=>cleanPhone(grouped[k].電話)).filter(Boolean))]
   var visibleKeys=new Set(displayOrder);
   for(let k of Object.keys(cartridgeSelectedKeys))if(!visibleKeys.has(k))delete cartridgeSelectedKeys[k];
   const current=CF.describe(CF.live)
   if(statusEl)statusEl.textContent=(monthFilter||'全部月份')+'　顯示 '+displayOrder.length+' / '+scopeCount+' 位客戶'+(current?'　｜　'+current:'');
   var html='<thead><tr>'
-    +'<th style="padding:8px 10px;text-align:center;white-space:nowrap;position:sticky;top:0;z-index:2;"><input type="checkbox" id="cartridgeSelectAllChk" onchange="toggleCartridgeSelectAll(this)"></th>'
+    +'<th style="padding:8px 10px;text-align:center;white-space:nowrap;position:sticky;top:0;z-index:2;"><input type="checkbox" id="cartridgeSelectAllChk" aria-label="全選符合篩選的客戶" title="全選所有符合篩選的客戶，包含尚未捲動到的資料" onchange="toggleCartridgeSelectAll(this)"></th>'
     +['客戶編號','客戶全稱','電話','地址','濾芯名稱與數量','上次換芯','周期（月）','下次換芯','接觸狀態','聯絡紀錄','安排派工'].map(function(h){
       return '<th style="padding:8px 10px;text-align:left;white-space:nowrap;position:sticky;top:0;z-index:2;">'+h+'</th>';
     }).join('')+'</tr></thead><tbody>';
@@ -9810,7 +9901,13 @@ window.renderCartridgeTable = function(options){
   if(!displayOrder.length){
     html += '<tr><td colspan="12" style="padding:20px;text-align:center;color:#999;">沒有符合的客戶，可清除篩選或選全部月份。</td></tr>';
   }
-  displayOrder.forEach(function(custKey){
+  const chunked=displayOrder.length>400&&typeof IntersectionObserver==='function'
+  const batchSize=120
+  let drawn=0
+  function nextRows(limit){
+   const stop=Math.min(displayOrder.length,drawn+limit)
+   for(;drawn<stop;drawn++){
+    const custKey=displayOrder[drawn]
     var group = grouped[custKey];
     var rows = group.rows;
     var firstRow = rows[0].r;
@@ -9875,7 +9972,7 @@ window.renderCartridgeTable = function(options){
       ? '<a href="'+mapUrl(group.地址)+'" target="_blank" style="color:#1565c0;text-decoration:underline;">'+escapeHtml(group.地址)+'</a>'
       : '<span style="color:#bbb;">未填</span>';
 
-    var phoneRaw = String(group.電話||'').replace(/(?:_x000[Dd]_|[\r\n])+/g,'、').trim();
+    var phoneRaw = cleanPhone(group.電話);
     var phoneCell = formatPhoneCellMultiline(phoneRaw, 'color:#1565c0;text-decoration:underline;font-weight:bold;');
 
     // 接觸狀態：已約（全部品項都排定）/ 已接觸未約 / 尚未接觸；可手動覆蓋
@@ -9908,15 +10005,29 @@ window.renderCartridgeTable = function(options){
       +'<td style="padding:7px 10px;">'+contactCell+'</td>'
       +'<td style="padding:7px 10px;">'+actionCell+'</td>'
       +'</tr>';
-  });
-  html+='</tbody>';
-  t.innerHTML=html;
-  const pickAll=document.getElementById('cartridgeSelectAllChk')
-  if(pickAll){
-    const count=displayOrder.filter(k=>cartridgeSelectedKeys[k]).length
-    pickAll.checked=count>0&&count===displayOrder.length
-    pickAll.indeterminate=count>0&&count<displayOrder.length
-    pickAll.disabled=!displayOrder.length
+   }
+  }
+  nextRows(chunked?batchSize:displayOrder.length)
+  t.innerHTML=html+'</tbody>';html=''
+  refreshCheckState()
+  if(chunked){
+    const more=document.createElement('button')
+    more.id='cfNextBatch';more.type='button'
+    more.style.cssText='display:block;margin:10px auto;padding:8px 20px;border:1px solid #ccdeeb;border-radius:7px;background:#f1f7fb;color:#27516d;cursor:pointer'
+    t.after(more)
+    const label=()=>{more.textContent='已載入 '+drawn+' / '+displayOrder.length+' 位客戶，點此顯示全部'}
+    const extend=all=>{
+     if(!more.isConnected||cfVisibleKeys!==displayOrder)return
+     nextRows(all?displayOrder.length:batchSize)
+     t.tBodies[0].insertAdjacentHTML('beforeend',html);html=''
+     if(drawn>=displayOrder.length){cfMoreObserver?.disconnect();cfMoreObserver=null;more.remove()}
+     else label()
+    }
+    more.onclick=()=>extend(true);label()
+    cfMoreObserver=new IntersectionObserver(entries=>{
+      if(entries.some(e=>e.isIntersecting))extend(false)
+    },{rootMargin:'1000px 0px'})
+    cfMoreObserver.observe(more)
   }
   if(!reuse)renderNoChangeList();
   updateBatchSelCountUI();
@@ -9927,18 +10038,13 @@ window.toggleCartridgeSelect = function(cb){
   var key = cb.getAttribute('data-key');
   if(cb.checked){ cartridgeSelectedKeys[key] = true; } else { delete cartridgeSelectedKeys[key]; }
   updateBatchSelCountUI();
-  var boxes = document.querySelectorAll('.cart-row-chk');
-  var headChk = document.getElementById('cartridgeSelectAllChk');
-  if(headChk) headChk.checked = boxes.length>0 && Array.from(boxes).every(function(x){ return x.checked; });
+  refreshCheckState()
 };
 window.toggleCartridgeSelectAll = function(cb){
-  var boxes = document.querySelectorAll('.cart-row-chk');
-  boxes.forEach(function(box){
-    box.checked = cb.checked;
-    var key = box.getAttribute('data-key');
-    if(cb.checked){ cartridgeSelectedKeys[key] = true; } else { delete cartridgeSelectedKeys[key]; }
-  });
-  updateBatchSelCountUI();
+  cfVisibleKeys.forEach(key=>{if(cb.checked)cartridgeSelectedKeys[key]=true;else delete cartridgeSelectedKeys[key]})
+  document.querySelectorAll('#cartridgeTable .cart-row-chk').forEach(box=>{box.checked=cb.checked})
+  refreshCheckState()
+  updateBatchSelCountUI()
 };
 function updateBatchSelCountUI(){
   var n = Object.keys(cartridgeSelectedKeys).filter(function(k){ return cartridgeSelectedKeys[k]; }).length;
@@ -9961,11 +10067,7 @@ window.copyCartridgePhones = function(){
   CF.live.flush();
   var t = document.getElementById('cartridgeTable');
   if(!t) return;
-  var phones = [];
-  t.querySelectorAll('td.cart-phone-cell').forEach(function(td){
-    var p = (td.getAttribute('data-phone')||'').trim();
-    if(p && phones.indexOf(p)<0) phones.push(p);
-  });
+  var phones=cfPhones.slice();
   if(!phones.length){
     showCartridgeToast('⚠️ 目前畫面沒有可複製的電話');
     return;
@@ -10945,9 +11047,10 @@ window.exportCartridgeExcel=CF.exportBook;
     if(!cartridgeData.length) return;
     var allJobs = (typeof jobs!=='undefined' && Array.isArray(jobs)) ? jobs : [];
     var changed = false;
+    const jobIds=new Set(allJobs.map(j=>j.id))
     cartridgeData.forEach(function(r){
       if(r._jobId&&!CF.excel(r)){
-        var still = allJobs.some(function(j){ return j.id === r._jobId; });
+        var still = jobIds.has(r._jobId);
         if(!still){
           delete r._jobId;
           delete r._arranged;
@@ -14562,7 +14665,8 @@ const batchbar=document.createElement('div');batchbar.className='ops-case-toolba
 $('jobListTable')?.parentElement?.before(batchbar);$('opsListWorkflow').onchange=()=>renderJobList();$('opsBatchClear').onclick=()=>{selected.clear();renderJobList();};
 function updateSelected(){for(const id of selected)if(!jobs.some(j=>String(j.id)===id))selected.delete(id);$('opsBatchCount').textContent='已選 '+selected.size+' 件';}
 const listBefore=renderJobList;renderJobList=function(){const result=listBefore.apply(this,arguments);if(!allowed())return result;const t=$('jobListTable');if(!t?.rows.length)return result;const header=t.rows[0],head=document.createElement('th');head.innerHTML='<input type="checkbox" aria-label="選取目前顯示案件" id="opsSelectAll">';header.prepend(head);const mh=document.createElement('th');mh.textContent='機型';header.append(mh);const mode=$('opsListWorkflow').value;
-for(const row of [...t.rows].slice(1)){const j=jobs.find(j=>String(j.id)===row.dataset.opsJobRow);if(!j)continue;row.hidden=mode==='active'?status(j)==='cancelled':mode!=='all'&&status(j)!==mode;const cell=document.createElement('td');cell.innerHTML=isValidJob({...j,cancelled:false,workflowStatus:'scheduled'})?`<input type="checkbox" aria-label="選取 ${esc(customerCode(j)||j.id)}" data-batch-id="${esc(j.id)}" ${selected.has(String(j.id))?'checked':''}>`:'';const codeCell=row.cells[7],statusCell=row.cells[1];codeCell.innerHTML=keyButton(customerCode(j));statusCell.innerHTML=(isHoldJob(j)?'<span class="hold-badge">暫押</span><br>':'')+`<select aria-label="案件進度" data-job-status="${esc(j.id)}">${Object.entries(labels).map(([k,v])=>`<option value="${k}" ${status(j)===k?'selected':''}>${v}</option>`).join('')}</select>${status(j)==='cancelled'?`<br><small>${esc(j.cancelReason||'未填原因')}</small>`:''}`;row.prepend(cell);const model=document.createElement('td');model.textContent=j.machineModel||j.model||'';row.append(model);}
+const opsById=new Map();for(const job of jobs){const k=String(job.id);if(!opsById.has(k))opsById.set(k,job)}
+for(const row of [...t.rows].slice(1)){const j=opsById.get(row.dataset.opsJobRow);if(!j)continue;row.hidden=mode==='active'?status(j)==='cancelled':mode!=='all'&&status(j)!==mode;const cell=document.createElement('td');cell.innerHTML=isValidJob({...j,cancelled:false,workflowStatus:'scheduled'})?`<input type="checkbox" aria-label="選取 ${esc(customerCode(j)||j.id)}" data-batch-id="${esc(j.id)}" ${selected.has(String(j.id))?'checked':''}>`:'';const codeCell=row.cells[7],statusCell=row.cells[1];codeCell.innerHTML=keyButton(customerCode(j));statusCell.innerHTML=(isHoldJob(j)?'<span class="hold-badge">暫押</span><br>':'')+`<select aria-label="案件進度" data-job-status="${esc(j.id)}">${Object.entries(labels).map(([k,v])=>`<option value="${k}" ${status(j)===k?'selected':''}>${v}</option>`).join('')}</select>${status(j)==='cancelled'?`<br><small>${esc(j.cancelReason||'未填原因')}</small>`:''}`;row.prepend(cell);const model=document.createElement('td');model.textContent=j.machineModel||j.model||'';row.append(model);}
 $('opsSelectAll').onchange=e=>{const rows=[...t.querySelectorAll('tr:not([hidden]) [data-batch-id]')];if(e.target.checked&&new Set([...selected,...rows.map(n=>n.dataset.batchId)]).size>100){alert('每次最多選取 100 件，請縮小篩選範圍。');e.target.checked=false;return;}for(const box of rows){box.checked=e.target.checked;if(box.checked)selected.add(box.dataset.batchId);else selected.delete(box.dataset.batchId);}updateSelected();};updateSelected();const visible=[...t.rows].slice(1).filter(r=>!r.hidden).length;if($('listFilterBadge'))$('listFilterBadge').insertAdjacentHTML('beforeend',` <span class="ops-batch-count">進度篩選後 ${visible} 件</span>`);return result;};
 $('jobListTable').addEventListener('change',e=>{const box=e.target;if(box.dataset.batchId){if(box.checked&&selected.size>=100){box.checked=false;alert('每次最多選取 100 件。');return;}if(box.checked)selected.add(box.dataset.batchId);else selected.delete(box.dataset.batchId);updateSelected();}if(box.dataset.jobStatus){const j=jobs.find(j=>String(j.id)===box.dataset.jobStatus);if(j){statusChange(j,box.value);box.value=status(j);}}});
 function overlap(a,b){const minutes=v=>{const [h,m]=String(v||'').split(':').map(Number);return Number.isFinite(h)&&Number.isFinite(m)?h*60+m:null;};const as=minutes(a.startTime||a.time),bs=minutes(b.startTime||b.time),ae=minutes(a.endTime)??(as+30),be=minutes(b.endTime)??(bs+30);return as!==null&&bs!==null&&as<be&&bs<ae;}
