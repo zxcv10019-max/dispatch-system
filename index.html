@@ -3641,6 +3641,14 @@ function setWorkItemValue(val){
   const panel=document.getElementById("fWorkItemPanel");
   if(!panel) return;
   const parts=String(val||"").split(/[、,，]/).map(s=>s.trim()).filter(Boolean);
+  panel.querySelectorAll('[data-original-work]').forEach(o=>o.remove());
+  const known=new Set([...panel.querySelectorAll('input[type=checkbox]')].map(cb=>cb.value));
+  for(const part of new Set(parts)){
+    if(known.has(part))continue;
+    const lbl=document.createElement('label'),cb=document.createElement('input');
+    lbl.dataset.originalWork='1';cb.type='checkbox';cb.value=part;cb.onchange=syncWorkItemValue;
+    lbl.append(cb,document.createTextNode(part));panel.append(lbl);
+  }
   panel.querySelectorAll("input[type=checkbox]").forEach(cb=>{
     cb.checked = parts.indexOf(cb.value) >= 0;
   });
@@ -3660,7 +3668,13 @@ function syncEndTimeByStart(){
 }
 
 
+function closeExpandedDispatchCard(){
+  const screen=document.getElementById('compactExpandOverlay');
+  if(screen)screen.style.display='none';
+  document.querySelectorAll('#schedulePage .job.expanded').forEach(el=>el.classList.remove('expanded'));
+}
 function openDispatchDrawer(){
+  closeExpandedDispatchCard();
   const panel=document.getElementById("dispatchPage");
   const overlay=document.getElementById("dispatchOverlay");
   if(panel) panel.classList.add("open");
@@ -3697,6 +3711,7 @@ function switchScheduleSubtab(view){
 }
 
 function showPage(pageId){
+  if(pageId!=='dispatchPage')closeExpandedDispatchCard();
   if(pageId==='opsTaskPage')pageId='opsOverviewPage';
   if(pageId==='installFollowupPage'&&!canEdit()){alert('你的帳號沒有查看安裝回訪的權限。');return;}
 
@@ -4061,10 +4076,14 @@ function addJobFromForm(){
 
   if(job.workflowStatus==='cancelled'&&!job.cancelReason){alert('請填寫取消原因。');return;}
   if(typeof opsReviewDuplicate==='function'&&!window.opsDuplicateAccepted&&opsReviewDuplicate(job,editingJobId,()=>{window.opsDuplicateAccepted=true;try{addJobFromForm();}finally{window.opsDuplicateAccepted=false;}}))return;
-  const wasEditing = !!editingJobId;
+  const wasEditing = editingJobId!=null;
   const savedJobId = wasEditing ? editingJobId : job.id;
-  if(editingJobId){
+  if(wasEditing){
     const idx=jobs.findIndex(x=>x.id===editingJobId);
+    if(idx<0 || jobs.some((x,i)=>i!==idx&&x.id===editingJobId)){
+      alert("找不到唯一對應的派工，尚未儲存。已保留表單內容，請先確認派工資料。");
+      return;
+    }
     if(idx>=0){
       jobs[idx]={...jobs[idx], ...job, id:editingJobId};
       saveJobs();
@@ -4095,6 +4114,7 @@ function addJobFromForm(){
 let _clearingForm = false;
 function clearDispatchForm(){
   _clearingForm = true;
+  document.querySelectorAll('#dispatchPage option[data-original-choice]').forEach(o=>o.remove());
   editingJobId = null;
   ["fOrderNo","fCustomerCode","fCustomerName","fCodeName","fPhone","fCity","fDistrict","fAddress","fWorkContent","fAmount"].forEach(function(id){
     const el = document.getElementById(id); if(el) el.value = "";
@@ -4759,6 +4779,7 @@ function buildScheduleBlockHtml(dates, today){
 }
 
 function renderSchedule(){
+  closeExpandedDispatchCard();
   // normalize old imported engineer names/codes
   jobs.forEach(j=>{ j.engineer=normalizeEngineerName(j.engineer); });
 
@@ -4850,7 +4871,7 @@ function jobCard(j){
   const statusList = Array.isArray(j.statusList) ? j.statusList : (j.status ? [j.status] : []);
   const statusOptions = ["已印單","已確認","已提醒"];
   const statusHtml = `<div class="status-checks" onclick="event.stopPropagation()">
-    ${statusOptions.map(o=>`<label><input type="checkbox" ${statusList.includes(o)?"checked":""} onchange="toggleJobStatusFlag(${j.id},'${o}',this.checked)">${o}</label>`).join("")}
+    ${statusOptions.map(o=>`<label><input type="checkbox" ${statusList.includes(o)?"checked":""} onchange="toggleJobStatusFlag(${jobKeyArgument(j.id)},'${o}',this.checked)">${o}</label>`).join("")}
   </div>`;
 
   const compactCode = escapeHtml(j.customerCode || j.codeName || "");
@@ -4858,12 +4879,12 @@ function jobCard(j){
   const compactCity = escapeHtml(String(j.city||"").trim());
   const compactDistrict = escapeHtml(String(j.district||"").trim());
 
-  return `<div class="job ${j.isHold?"hold-job-card":""} ${(j.isLeaveJob && String(j.workItem||'').startsWith('出差'))?"trip-job-card":""} ${(j.isLeaveJob && String(j.workItem||'')==='不加班')?"noOT-job-card":""} ${(j.isLeaveJob && !String(j.workItem||'').startsWith('出差') && String(j.workItem||'')!=='不加班')?"leave-job-card":""} ${jobWorkColorClass(j)}" data-job-id="${j.id}" style="" draggable="true" ondragstart="dragStart(${j.id})" onclick="toggleJobExpand(event,${j.id})">
+  return `<div class="job ${j.isHold?"hold-job-card":""} ${(j.isLeaveJob && String(j.workItem||'').startsWith('出差'))?"trip-job-card":""} ${(j.isLeaveJob && String(j.workItem||'')==='不加班')?"noOT-job-card":""} ${(j.isLeaveJob && !String(j.workItem||'').startsWith('出差') && String(j.workItem||'')!=='不加班')?"leave-job-card":""} ${jobWorkColorClass(j)}" data-job-id="${escapeHtml(String(j.id))}" style="" draggable="true" ondragstart="dragStart(${jobKeyArgument(j.id)})" onclick="toggleJobExpand(event,${jobKeyArgument(j.id)})">
     <div class="job-top">
-      <div class="card-main" style="cursor:pointer;" onclick="handleCardMainClick(event,${j.id})" title="點擊修改此筆派工資料"><span class="compact-hide">${escapeHtml(codeName)}${overlapHtml}</span>${compactCity?`<span class="compact-city">${compactCity}</span>`:""}${compactDistrict?`<span class="compact-district">${compactDistrict}</span>`:""}<span class="compact-code">${compactCode}${overlapHtml}</span><span class="compact-name">${compactName}</span></div>
+      <div class="card-main" style="cursor:pointer;" onclick="handleCardMainClick(event,${jobKeyArgument(j.id)})" title="點擊修改此筆派工資料"><span class="compact-hide">${escapeHtml(codeName)}${overlapHtml}</span>${compactCity?`<span class="compact-city">${compactCity}</span>`:""}${compactDistrict?`<span class="compact-district">${compactDistrict}</span>`:""}<span class="compact-code">${compactCode}${overlapHtml}</span><span class="compact-name">${compactName}</span></div>
       <div class="actions">
-        <button class="edit" onclick="editJobForm(${j.id},event)">改</button>
-        <button class="delete" onclick="event.stopPropagation();deleteJob(${j.id})">X</button>
+        <button class="edit" onclick="editJobForm(${jobKeyArgument(j.id)},event)">改</button>
+        <button class="delete" onclick="event.stopPropagation();deleteJob(${jobKeyArgument(j.id)})">X</button>
       </div>
     </div>
 
@@ -5099,7 +5120,7 @@ function deleteJob(id){
 }
 function handleCardMainClick(ev,id){
   const compact = document.body.classList.contains('compact-schedule');
-  const el = document.querySelector('.job[data-job-id="'+id+'"]');
+  const el = ev?.target?.closest?.('.job') || document.querySelector('.job[data-job-id="'+CSS.escape(String(id))+'"]');
   const isExpanded = !!(el && el.classList.contains('expanded'));
   if(compact && !isExpanded){
     if(typeof window.toggleJobExpand==='function') window.toggleJobExpand(ev,id);
@@ -5107,17 +5128,34 @@ function handleCardMainClick(ev,id){
   }
   editJobForm(id,ev);
 }
+// Preserve the original job key type when passing identifiers to HTML click handlers.
+function jobKeyArgument(id){
+  return escapeHtml(JSON.stringify(id??null));
+}
 function editJobForm(id,event){
   if(!requireEdit("修改派工")) return;
   if(event) event.stopPropagation();
-  const j=jobs.find(x=>x.id===id);
-  if(!j) return;
-  editingJobId=id;
+  const matches=id==null||id===''?[]:jobs.filter(x=>x.id===id);
+  if(matches.length!==1){
+    alert(matches.length?'這筆派工的識別碼重複，已停止編輯以免改錯資料。':'找不到這筆派工，請確認資料是否已同步。');
+    return;
+  }
+  const j=matches[0];
+  editingJobId=j.id;
   showPage("dispatchPage");
-  document.getElementById("fEngineer").value=j.engineer||"";
-  document.getElementById("fDate").value=j.date||"";
-  document.getElementById("fStartTime").value=j.startTime||j.time||"09:30";
-  document.getElementById("fEndTime").value=j.endTime||"10:30";
+  const selectExisting=(field,v)=>{
+    const sel=document.getElementById(field);
+    sel.querySelectorAll('[data-original-choice]').forEach(o=>o.remove());
+    const value=String(v??'');
+    if(value&&![...sel.options].some(o=>o.value===value)){
+      const opt=new Option(value,value);opt.dataset.originalChoice='1';sel.add(opt);
+    }
+    sel.value=value;
+  };
+  selectExisting('fEngineer',normalizeEngineerName(j.engineer));
+  document.getElementById("fDate").value=normalizeExcelDate(j.date);
+  selectExisting('fStartTime',normalizeExcelTime(j.startTime||j.time||"09:30"));
+  selectExisting('fEndTime',normalizeExcelTime(j.endTime||"10:30"));
   document.getElementById("fOrderNo").value=j.orderNo||"";
   document.getElementById("fCustomerCode").value=j.customerCode||"";
   document.getElementById("fCustomerName").value=j.customerName||"";
@@ -5128,8 +5166,8 @@ function editJobForm(id,event){
   document.getElementById("fAddress").value=j.address||"";
   setWorkItemValue(j.workItem||"");
   document.getElementById("fWorkContent").value=j.workContent||"";
-  document.getElementById("fAmount").value=j.amount||"";
-  document.getElementById("fPayment").value=j.payment||"";
+  document.getElementById("fAmount").value=j.amount??"";
+  selectExisting('fPayment',j.payment);
   const holdNow = isHoldJob(j);
   const stNormalEl = document.getElementById("fStatusNormal"); if(stNormalEl) stNormalEl.checked = !holdNow;
   const stHoldEl = document.getElementById("fStatusHold"); if(stHoldEl) stHoldEl.checked = holdNow;
@@ -5864,7 +5902,7 @@ function renderJobList(){
     const isHold = !!j.isHold || !j.date;
     const highlight = kw ? 'style="background:#fffde7;"' : '';
     html+=`<tr data-ops-job-row="${escapeHtml(String(j.id))}" class="${isHold?"hold-row":""}" ${highlight}>
-      <td><button class="edit" onclick="editJobForm(${j.id},event)">改</button> <button class="delete" onclick="deleteJob(${j.id})">X</button></td>
+      <td><button class="edit" onclick="editJobForm(${jobKeyArgument(j.id)},event)">改</button> <button class="delete" onclick="deleteJob(${jobKeyArgument(j.id)})">X</button></td>
       <td>${isHold?'<span class="hold-badge">暫押</span>':'正式'}</td>
       <td>${escapeHtml(j.engineer)}</td>
       <td>${isHold?'<span style="color:#3949ab;font-weight:bold;">暫押未排日期</span>':escapeHtml(j.date)}</td>
@@ -8461,6 +8499,7 @@ body.compact-schedule .job.expanded .status-checks{ display:flex !important; fon
   window.scheduleViewMode = (function(){ try{ return localStorage.getItem(KEY) || 'standard'; }catch(e){ return 'standard'; } })();
 
   window.applyScheduleViewModeUI = function(){
+    if(window.scheduleViewMode!=='compact')closeExpandedDispatchCard();
     var compact = window.scheduleViewMode === 'compact';
     document.body.classList.toggle('compact-schedule', compact);
     var btn = document.getElementById('viewModeToggleBtn');
@@ -8521,10 +8560,10 @@ body.compact-schedule .job.expanded .status-checks{ display:flex !important; fon
     return o;
   }
 
-  function collapseAll(){
-    document.querySelectorAll('.job.expanded').forEach(function(el){ el.classList.remove('expanded'); });
-    getOverlay().style.display = 'none';
-  }
+  function collapseAll(){closeExpandedDispatchCard()}
+  document.addEventListener('keydown',e=>{
+    if(e.key==='Escape'&&document.getElementById('compactExpandOverlay')?.style.display==='block')collapseAll()
+  });
 
   // 精簡模式下，點卡片本身展開浮出完整內容；再點關閉
   window.toggleJobExpand = function(ev, id){
@@ -8533,7 +8572,7 @@ body.compact-schedule .job.expanded .status-checks{ display:flex !important; fon
     // 不能被這裡的 preventDefault/stopPropagation 擋掉，否則會點了沒反應
     if(ev && ev.target && ev.target.closest && ev.target.closest('a,button,input,textarea,select,.actions,.status-checks')) return;
     if(ev){ ev.preventDefault(); ev.stopPropagation(); }
-    var el = document.querySelector('.job[data-job-id="'+id+'"]');
+    var el = ev?.target?.closest?.('.job') || document.querySelector('.job[data-job-id="'+CSS.escape(String(id))+'"]');
     if(!el) return;
     var isOpen = el.classList.contains('expanded');
     collapseAll();
@@ -14651,7 +14690,7 @@ function renderActivity(){if(!allowed())return;if(pendingJournal.length&&!journa
 const modelFields=document.createElement('div');modelFields.className='ops-case-model-fields field-wide';modelFields.innerHTML=`<label>機型（獨立欄位）<input id="opsMachineModel" placeholder="例如 GD600＋GD3"></label><label>案件進度<select id="opsWorkflowStatus">${Object.entries(labels).map(([k,v])=>`<option value="${k}">${v}</option>`).join('')}</select></label><label style="grid-column:1/-1">取消原因（取消時必填）<input id="opsCancelReason" placeholder="保留取消原因，供後續查詢"></label>`;
 const anchor=$('fWorkContent');if(anchor)anchor.closest('div')?.parentElement?.append(modelFields);
 const formBefore=getFormJob;getFormJob=function(){const j=formBefore.apply(this,arguments);return {...j,machineModel:$('opsMachineModel')?.value.trim()||'',workflowStatus:$('opsWorkflowStatus')?.value||'scheduled',cancelReason:$('opsCancelReason')?.value.trim()||'',cancelled:$('opsWorkflowStatus')?.value==='cancelled'};};
-const editBefore=editJobForm;editJobForm=function(id,event){const result=editBefore.apply(this,arguments),j=jobs.find(j=>String(j.id)===String(id));if(j&&allowed()){$('opsMachineModel').value=j.machineModel||j.model||'';$('opsWorkflowStatus').value=status(j);$('opsCancelReason').value=j.cancelReason||'';}return result;};
+const editBefore=editJobForm;editJobForm=function(id,event){const result=editBefore.apply(this,arguments),j=jobs.find(j=>j.id===id);if(j&&editingJobId===id&&allowed()){$('opsMachineModel').value=j.machineModel||j.model||'';$('opsWorkflowStatus').value=status(j);$('opsCancelReason').value=j.cancelReason||'';}return result;};
 const clearBefore=clearDispatchForm;clearDispatchForm=function(){const result=clearBefore.apply(this,arguments);$('opsMachineModel').value='';$('opsWorkflowStatus').value='scheduled';$('opsCancelReason').value='';return result;};
 installModel=function(j){return j.machineModel||j.model||j.workContent||'未填機型';};
 const validBefore=isValidJob;isValidJob=function(j){return status(j)!=='cancelled'&&validBefore(j);};
