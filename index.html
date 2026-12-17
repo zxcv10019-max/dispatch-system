@@ -2567,32 +2567,13 @@ const CUSTOMERS_KEY = "paigong_customers_v1";
     if(!localStorage.getItem(CUSTOMERS_KEY) && localStorage.getItem(oldCustKey)){
       localStorage.setItem(CUSTOMERS_KEY, localStorage.getItem(oldCustKey));
     }
-    // 清除所有舊版 key 以釋放空間
-    const oldKeys = ["dispatchCustomersCompleteV8_engineers","dispatchJobsV6","dispatchJobsV5",
-      "paigong_jobs_v1","paigong_jobs_v2","dispatch_jobs_clean"];
-    oldKeys.forEach(k=>{ try{ if(localStorage.getItem(k)) localStorage.removeItem(k); }catch(_){} });
   }catch(e){}
 })();
 // 嘗試從 localStorage 讀取快取（可能因空間限制不存在，登入後改從 Firestore 讀取）
 let jobs=(function(){ try{ return JSON.parse(localStorage.getItem(JOBS_KEY)||"[]"); }catch(e){ return []; } })();
 let customers=(function(){ try{ return JSON.parse(localStorage.getItem(CUSTOMERS_KEY)||"[]"); }catch(e){ return []; } })();
 
-// 若 localStorage 已接近上限，主動清除本機快取（資料已在 Firestore，登入後會自動重新下載）
-(function freeLocalStorageIfNeeded(){
-  try{
-    const testKey = "__quota_test__";
-    // 試寫一個小值，若 setQuota 失敗代表確實快滿
-    let totalSize = 0;
-    for(let k in localStorage){ try{ totalSize += (localStorage.getItem(k)||"").length * 2; }catch(_){} }
-    if(totalSize > 4 * 1024 * 1024){ // > 4MB
-      console.warn("localStorage 快達上限（" + Math.round(totalSize/1024) + " KB），清除本機快取，資料由 Firestore 提供");
-      try{ localStorage.removeItem(JOBS_KEY); }catch(_){}
-      try{ localStorage.removeItem(CUSTOMERS_KEY); }catch(_){}
-      jobs = [];
-      customers = [];
-    }
-  }catch(e){}
-})();
+// 保留舊快取，讀取完整後才嘗試替換。
 let dragId=null;
 let editingJobId=null;
 
@@ -2614,6 +2595,16 @@ const GOOGLE_MAPS_API_KEY = firebaseConfig.apiKey;
 let firebaseApp=null, firebaseAuth=null, firebaseDb=null;
 let currentUser=null;
 let cloudUnsubscribe=null;
+let sharedReadLocked=false,sharedSyncSession=0,readNoticeTimer=null;
+function sharedReadNotice(msg,error=false){
+  setSyncStatus(msg,error?'err':'wait');
+  const el=document.getElementById('syncStatus');
+  if(!el || !error)return;
+  const retry=document.createElement('button');
+  retry.type='button';retry.textContent='重新讀取';
+  retry.onclick=()=>{if(!savingCloud&&!dispatchPending()&&!localDirty)startCloudSync();};
+  el.appendChild(retry);
+}
 let cloudFallbackPollTimer=null;
 let activityUnsubscribe=null;
 let isApplyingRemote=false;
@@ -2634,6 +2625,9 @@ let lastLocalCustomersCount=0;
 let __lastSavedSnapshot = { jobs:null, customers:null, cartridge:null, contactlogs:null };
 // 下載端對應：記錄上次從雲端讀到的四種資料雜湊值，之後只有雜湊變了的類型才需要重新整批下載。
 let __lastRemoteHashes = null;
+// 操作紀錄和派工分開寫入。只有包含派工分塊的批次成功，才能確認該次修改。
+let dispatchRevision=0, dispatchCommitted=0, cloudReadGeneration=0;
+function dispatchPending(){return dispatchRevision!==dispatchCommitted;}
 function __quickHash(str){
   // 簡單、快速的字串雜湊（非加密用途），只用來判斷內容是否改變，避免每次都整批下載/上傳。
   let h = 0;
@@ -2677,7 +2671,7 @@ function hideSyncLock(){
   }
 }
 window.addEventListener("beforeunload", function(e){
-  if(typeof savingCloud !== "undefined" && savingCloud){
+  if(typeof savingCloud !== "undefined" && (savingCloud || dispatchPending())){
     e.preventDefault();
     e.returnValue = "資料同步中，現在離開可能會遺失剛剛的變更，確定要離開嗎？";
     return e.returnValue;
@@ -2747,9 +2741,11 @@ function hasAccess(){
   return currentRole === "admin" || currentRole === "editor" || currentRole === "viewer";
 }
 function canEdit(){
+  if(sharedReadLocked)return false;
   return currentRole === "admin" || currentRole === "editor";
 }
 function requireEdit(action="操作"){
+  if(sharedReadLocked){alert("共用資料還沒讀取完整，暫停編輯以保護資料。");return false;}
   if(canEdit()) return true;
   alert(`你的帳號目前是「查看」權限，不能${action}。`);
   return false;
@@ -2911,6 +2907,7 @@ function readContactLogEntryFromCloud(entry, target){
 }
 
 async function saveCloudNow(){
+  if(sharedReadLocked){sharedReadNotice("尚未讀取完整，已暫停上傳",true);return false;}
   if(!currentUser){ setSyncStatus("未登入，資料暫存在本機", "wait"); return; }
   if(!hasAccess()){
     setSyncStatus(`已登入：${currentUser.email}（未授權）`, "err");
@@ -2921,6 +2918,7 @@ async function saveCloudNow(){
     return;
   }
   if(isApplyingRemote) return;
+  if(savingCloud){queueCloudSave();return;}
   const root=sharedRootRef();
   const chunks=chunksColRef();
   if(!root || !chunks) return;
@@ -2982,7 +2980,9 @@ async function saveCloudNow(){
       }
     }
 
-    const jobChunks = chunkArray(jobs || [], 120);
+    const writeRevision=dispatchRevision;
+    const jobSnapshot=stripUndefinedDeep(jobs || []);
+    const jobChunks = chunkArray(jobSnapshot, 120);
     const customerChunks = chunkArray(customers || [], 250);
     const cleanCartridgeData = stripUndefinedDeep(cartridgeData || []);
     const cartridgeChunks = chunkArray(cleanCartridgeData, 300);
@@ -2993,13 +2993,13 @@ async function saveCloudNow(){
     // 效能優化核心：算出這四種資料「目前的內容」跟「上次成功同步時」是否一樣，
     // 完全沒變的類型就不整批刪除重寫，省下大量 Firestore 讀寫，也是同步變快的關鍵。
     const __sig = {
-      jobs: JSON.stringify(jobs || []),
+      jobs: JSON.stringify(jobSnapshot),
       customers: JSON.stringify(customers || []),
       cartridge: JSON.stringify(cleanCartridgeData),
       contactlogs: JSON.stringify(contactLogEntries)
     };
     const __changed = {
-      jobs: __sig.jobs !== __lastSavedSnapshot.jobs,
+      jobs: dispatchPending() || __sig.jobs !== __lastSavedSnapshot.jobs,
       customers: __sig.customers !== __lastSavedSnapshot.customers,
       cartridge: __sig.cartridge !== __lastSavedSnapshot.cartridge,
       contactlogs: __sig.contactlogs !== __lastSavedSnapshot.contactlogs
@@ -3033,7 +3033,7 @@ async function saveCloudNow(){
       chunked:true,
       jobsChunkCount:jobChunks.length,
       customersChunkCount:customerChunks.length,
-      jobsCount:(jobs||[]).length,
+      jobsCount:jobSnapshot.length,
       customersCount:(customers||[]).length,
       leaveRecords:Array.isArray(leaveRecords) ? leaveRecords : [],
       leaveRecordsCount:(leaveRecords||[]).length,
@@ -3054,10 +3054,13 @@ async function saveCloudNow(){
     await commitIfNeeded(true);
     // 這次同步成功後，本機內容跟雲端完全一致，更新基準值供下次比對
     __lastSavedSnapshot = __sig;
-    localDirty = false;
+    dispatchCommitted=writeRevision;
+    ++cloudReadGeneration;
+    localDirty = dispatchPending();
     savingCloud = false;
     hideSyncLock();
     announceSyncActivity(false);
+    if(dispatchPending()){queueCloudSave();return;}
     setSyncStatus(`已同步共用派工表：${currentUser.email}（${roleLabel()}）`, "ok");
     return true;
   }catch(err){
@@ -3075,6 +3078,7 @@ async function saveCloudNow(){
 // 資料量大時會明顯變慢。但「標記不更換／延後月份／刪除聯絡紀錄」這幾個動作
 // 只會改到換芯名單和聯絡紀錄，所以改用這個只動兩種分塊的版本，上傳速度快很多。
 async function saveCartridgeAndLogsNow(label){
+  if(sharedReadLocked){sharedReadNotice("尚未讀取完整，已暫停上傳",true);return false;}
   if(!currentUser){ setSyncStatus("未登入，資料暫存在本機", "wait"); return; }
   if(!hasAccess()){
     setSyncStatus(`已登入：${currentUser.email}（未授權）`, "err");
@@ -3085,6 +3089,7 @@ async function saveCartridgeAndLogsNow(label){
     return;
   }
   if(isApplyingRemote) return;
+  if(savingCloud){queueCloudSave();return;}
   // 保險：換芯名單本機是空的不太合理，直接停止，不改走完整同步。
   // 因為完整 saveCloudNow() 會重寫所有資料，若本機還沒載完容易失敗或觸發防呆。
   if(!Array.isArray(cartridgeData) || cartridgeData.length===0){
@@ -3148,10 +3153,11 @@ async function saveCartridgeAndLogsNow(label){
     await commitIfNeeded(true);
     // 這兩種資料現在跟雲端一致了，更新基準值（jobs/customers 基準值維持不動，交給完整同步負責）
     __lastSavedSnapshot = Object.assign({}, __lastSavedSnapshot, { cartridge: __sigCartridge, contactlogs: __sigContactLogs });
-    localDirty = false;
+    localDirty = dispatchPending();
     savingCloud = false;
     hideSyncLock();
     announceSyncActivity(false);
+    if(dispatchPending()){queueCloudSave();return;}
     setSyncStatus(`已同步共用派工表：${currentUser.email}（${roleLabel()}）`, "ok");
     return true;
   }catch(err){
@@ -3176,7 +3182,7 @@ async function loadCloudChunks(meta, onlyTypes){
   // onlyTypes：只下載指定的資料類型分塊（例如只有 jobs 變了，就不用連 customers/cartridge 一起整批下載）。
   // 不指定時（例如除錯工具直接呼叫）維持原本行為，抓全部四種。
   const wanted = Array.isArray(onlyTypes) && onlyTypes.length>0 && onlyTypes.length<4 ? onlyTypes : null;
-  const snap = wanted ? await chunks.where('type','in',wanted).get() : await chunks.get();
+  const snap = wanted ? await chunks.where('type','in',wanted).get({source:'server'}) : await chunks.get({source:'server'});
   const jobParts=[], customerParts=[], cartridgeParts=[], contactLogParts=[];
   snap.forEach(doc=>{
     const d=doc.data()||{};
@@ -3185,6 +3191,19 @@ async function loadCloudChunks(meta, onlyTypes){
     if(d.type==="cartridge") cartridgeParts[d.index||0]=Array.isArray(d.items)?d.items:[];
     if(d.type==="contactlogs") contactLogParts[d.index||0]=Array.isArray(d.items)?d.items:[];
   });
+  for(const [key,parts,blocks,count] of [
+    ['jobs',jobParts,meta.jobsChunkCount,meta.jobsCount],
+    ['customers',customerParts,meta.customersChunkCount,meta.customersCount],
+    ['cartridge',cartridgeParts,meta.cartridgeChunkCount,meta.cartridgeDataCount],
+    ['contactlogs',contactLogParts,meta.contactLogsChunkCount,meta.contactLogsCount]
+  ]){
+    if(wanted&&!wanted.includes(key))continue;
+    if(blocks==null&&key!=='jobs'&&key!=='customers')continue;
+    if((blocks!=null&&Number(blocks)!==parts.length)||Object.keys(parts).length!==parts.length||
+       (count!=null&&Number(count)!==parts.reduce((sum,p)=>sum+p.length,0))){
+      throw Error('雲端資料筆數不符 '+key);
+    }
+  }
   const contactLogsObj = {};
   contactLogParts.flat().forEach(entry=>{
     readContactLogEntryFromCloud(entry, contactLogsObj);
@@ -3203,45 +3222,49 @@ async function applyRemoteData(data){
   const remoteToken = data.clientImportToken || "";
   const now = Date.now();
 
-  // 本機正在寫入雲端時，不接受舊快照覆蓋畫面
-  if(savingCloud){
-    setSyncStatus("同步中，保留本機資料…", "wait");
-    return;
-  }
+  // 涵蓋 650ms 等待、上傳、失敗待重試，以及修改前就開始讀取的舊資料。
+  if(savingCloud || dispatchPending())return false;
+  const readRevision=dispatchRevision, readGeneration=++cloudReadGeneration;
 
   // 匯入保護期內：只接受同一個 token 的雲端回傳
   if(importProtectActive && now < ignoreRemoteUntil && remoteToken !== importProtectToken){
     setSyncStatus("匯入資料上傳中，等待雲端確認…", "wait");
-    return;
+    return false;
   }
 
   const payloadScope=String(currentUser?.uid||currentUser?.email||'');
-  let payloadKey='';try{payloadKey=JSON.stringify(data);}catch(e){}
-  if(payloadKey&&!localDirty&&!importProtectActive&&payloadScope===lastAppliedCloudScope&&payloadKey===lastAppliedCloudPayload)return;
+  let payloadKey='';try{const {opsJournal,...mainData}=data;payloadKey=JSON.stringify(mainData);}catch(e){}
+  if(payloadKey&&!localDirty&&!importProtectActive&&payloadScope===lastAppliedCloudScope&&payloadKey===lastAppliedCloudPayload)return false;
   let remoteJobs = Array.isArray(data.jobs) ? data.jobs : null;
   let remoteCustomers = Array.isArray(data.customers) ? data.customers : null;
   let remoteLeaveRecords = Array.isArray(data.leaveRecords) ? data.leaveRecords : null;
   let remoteCartridgeData = Array.isArray(data.cartridgeData) ? data.cartridgeData : null;
   let remoteContactLogs = (data.contactLogs && typeof data.contactLogs==='object') ? data.contactLogs : null;
   if(data.chunked){
+    if(data.jobsChunkCount!==undefined)remoteJobs=null;
+    if(data.customersChunkCount!==undefined)remoteCustomers=null;
+    if(data.cartridgeChunkCount!==undefined)remoteCartridgeData=null;
+    if(data.contactLogsChunkCount!==undefined)remoteContactLogs=null;
     // 效能優化：跟上次讀到的雜湊值比對，只有真的變過的類型才整批下載，
     // 其餘類型維持本機現有資料（本機資料本來就跟雲端一致），大幅減少每次同步要下載的資料量。
     let typesToLoad = ['jobs','customers','cartridge','contactlogs'];
     if(__lastRemoteHashes){
       typesToLoad = typesToLoad.filter(function(t){
-        const key = t + 'Hash';
+        const key = t==='contactlogs'?'contactLogsHash':t+'Hash';
         return data[key] !== __lastRemoteHashes[key];
       });
     }
     if(typesToLoad.length){
       const loaded = await loadCloudChunks(data, typesToLoad);
+      if(savingCloud || dispatchPending() || readGeneration!==cloudReadGeneration ||
+         readRevision!==dispatchRevision || payloadScope!==String(currentUser?.uid||currentUser?.email||''))return false;
       if(typesToLoad.includes('jobs')) remoteJobs = loaded.jobs;
       if(typesToLoad.includes('customers')) remoteCustomers = loaded.customers;
       // 換芯/聯絡紀錄改用分塊儲存；若文件有分塊計數欄位，以分塊結果為準（即使是空陣列也要套用，才能正確反映清空狀態）
       if(typesToLoad.includes('cartridge') && data.cartridgeChunkCount !== undefined) remoteCartridgeData = loaded.cartridgeData;
       if(typesToLoad.includes('contactlogs') && data.contactLogsChunkCount !== undefined) remoteContactLogs = loaded.contactLogs;
     }
-    __lastRemoteHashes = { jobsHash:data.jobsHash, customersHash:data.customersHash, cartridgeHash:data.cartridgeHash, contactLogsHash:data.contactLogsHash };
+
   }
 
   const localJobsCount = (jobs||[]).length;
@@ -3273,7 +3296,7 @@ async function applyRemoteData(data){
     // 若所有資料都被保護掉，才真正跳過這次快照
     if(!remoteJobs && !remoteCustomers && !remoteLeaveRecords && !remoteCartridgeData && !remoteContactLogs){
       setSyncStatus("保留剛匯入的本機資料，等待雲端同步…", "wait");
-      return;
+      return false;
     }
   }
 
@@ -3298,7 +3321,11 @@ async function applyRemoteData(data){
     localDirty = false;
   }
 
+  if(sharedReadLocked && !(remoteJobs?.length || remoteCustomers?.length || remoteCartridgeData?.length ||
+      remoteLeaveRecords?.length || remoteContactLogsCount))throw Error('共用資料為空，保留快取');
   isApplyingRemote = true;
+  try{
+  sharedReadLocked=false;
   if(remoteJobs) jobs = remoteJobs;
   if(remoteCustomers){ customers = remoteCustomers; sortCustomersByCode(); }
   if(remoteLeaveRecords) leaveRecords = normalizeLeaveRecords(remoteLeaveRecords);
@@ -3321,10 +3348,10 @@ async function applyRemoteData(data){
     }
   }
   // 快取到 localStorage（可能因空間不足而略過）
-  try{ localStorage.setItem(JOBS_KEY, JSON.stringify(jobs || [])); }catch(e){ try{localStorage.removeItem(JOBS_KEY);}catch(_){} }
-  try{ localStorage.setItem(CUSTOMERS_KEY, JSON.stringify(customers || [])); }catch(e){ try{localStorage.removeItem(CUSTOMERS_KEY);}catch(_){} }
-  try{ localStorage.setItem(LEAVE_KEY, JSON.stringify(leaveRecords || [])); }catch(e){ try{localStorage.removeItem(LEAVE_KEY);}catch(_){} }
-  try{ localStorage.setItem(CARTRIDGE_KEY, JSON.stringify(cartridgeData || [])); }catch(e){ try{localStorage.removeItem(CARTRIDGE_KEY);}catch(_){} }
+  try{ localStorage.setItem(JOBS_KEY, JSON.stringify(jobs || [])); }catch(e){ /* 保留前一份快取 */ }
+  try{ localStorage.setItem(CUSTOMERS_KEY, JSON.stringify(customers || [])); }catch(e){ /* 保留前一份快取 */ }
+  try{ localStorage.setItem(LEAVE_KEY, JSON.stringify(leaveRecords || [])); }catch(e){ /* 保留前一份快取 */ }
+  try{ localStorage.setItem(CARTRIDGE_KEY, JSON.stringify(cartridgeData || [])); }catch(e){ /* 保留前一份快取 */ }
   if(remoteCustomers)updateCustomerCodeList();
   const visiblePage=id=>document.getElementById(id)?.classList.contains('active');
   if(visiblePage('schedulePage')){renderSchedule();renderAvailableSlots();}
@@ -3342,18 +3369,20 @@ async function applyRemoteData(data){
     const adminEl = document.getElementById('adminPage');
     if(adminEl && adminEl.classList.contains('active') && typeof renderAdminDashboard==='function') renderAdminDashboard();
   }catch(e){ /* 統計頁重繪失敗不影響主同步流程 */ }
-  applyRoleUI();
   // 套用完雲端資料後，本機內容此刻跟雲端一致，更新「上傳比對基準值」，
   // 這樣使用者下一個小編輯只會被判定成「改到那一種」，不會誤判成四種全部都要重寫。
   try{
     __lastSavedSnapshot = {
-      jobs: JSON.stringify(jobs || []),
-      customers: JSON.stringify(customers || []),
-      cartridge: JSON.stringify(stripUndefinedDeep(cartridgeData || [])),
-      contactlogs: JSON.stringify(buildContactLogEntriesForCloud())
+      jobs: remoteJobs ? JSON.stringify(jobs || []) : __lastSavedSnapshot.jobs,
+      customers: remoteCustomers ? JSON.stringify(customers || []) : __lastSavedSnapshot.customers,
+      cartridge: remoteCartridgeData ? JSON.stringify(stripUndefinedDeep(cartridgeData || [])) : __lastSavedSnapshot.cartridge,
+      contactlogs: remoteContactLogs ? JSON.stringify(buildContactLogEntriesForCloud()) : __lastSavedSnapshot.contactlogs
     };
   }catch(e){ /* 基準值更新失敗不影響主流程，頂多下次多重寫一種類型 */ }
-  isApplyingRemote = false;
+  if(data.chunked){
+    __lastRemoteHashes = { jobsHash:data.jobsHash, customersHash:data.customersHash, cartridgeHash:data.cartridgeHash, contactLogsHash:data.contactLogsHash };
+  }
+  }finally{isApplyingRemote = false;}
   if(payloadKey&&!localDirty&&!savingCloud&&!importProtectActive){lastAppliedCloudPayload=payloadKey;lastAppliedCloudScope=payloadScope;}
   applyRoleUI();
 }
@@ -3367,60 +3396,49 @@ function startCloudSync(){
   }
   if(cloudUnsubscribe) cloudUnsubscribe();
   const ref = sharedRootRef();
-  setSyncStatus("讀取共用派工表…", "wait");
-  cloudUnsubscribe = ref.onSnapshot(async doc=>{
+  const session=++sharedSyncSession;
+  const owner=currentUser;
+  const current=()=>session===sharedSyncSession&&owner===currentUser;
+  ++cloudReadGeneration;
+  sharedReadLocked=true;
+  __lastRemoteHashes=null;
+  lastAppliedCloudPayload="";
+  applyRoleUI();
+  sharedReadNotice("讀取共用派工表…");
+  clearTimeout(readNoticeTimer);
+  readNoticeTimer=setTimeout(()=>{
+    if(current()&&sharedReadLocked)sharedReadNotice("雲端尚未讀取完成，已暫停上傳",true);
+  },25000);
+  function readError(err){
+    if(!current()||dispatchPending()||savingCloud||localDirty)return;
+    clearTimeout(readNoticeTimer);
+    ++cloudReadGeneration;
+    sharedReadLocked=true;
+    __lastRemoteHashes=null;
+    lastAppliedCloudPayload="";
+    applyRoleUI();
+    console.error("共用資料讀取失敗",err);
+    sharedReadNotice(err?.code==='permission-denied'?"雲端拒絕讀取，已暫停上傳":"共用資料未完整讀取，已暫停上傳",true);
+  }
+  async function receive(doc){
+    if(!current()||doc.metadata?.fromCache||doc.metadata?.hasPendingWrites)return;
+    if(!doc.exists){readError(Error("找不到共用文件"));return;}
     try{
-      if(doc.exists){
-        const data = doc.data() || {};
-        // 如果共用雲端還是空的，而本機有資料且有編輯權，優先把本機資料補上雲端
-        // 注意：localDirty 不列為必要條件，頁面剛載入時也要能自動補上
-        // 同時檢查 contactLogsCount：雲端有聯絡紀錄但 cartridgeData=0 時，不能用本機空的聯絡紀錄去覆蓋
-        const remoteCount = Number(data.jobsCount || 0) + Number(data.customersCount || 0) + Number(data.leaveRecordsCount || 0) + Number(data.cartridgeDataCount || 0);
-        const remoteHasContactLogs = Number(data.contactLogsCount || 0) > 0;
-        const localCartridgeLen = (typeof cartridgeData!=='undefined' && cartridgeData) ? cartridgeData.length : 0;
-        const localContactLogsLen = Object.keys(getContactLogsForSync()).length;
-        const localCount = (jobs||[]).length + (customers||[]).length + (leaveRecords||[]).length + localCartridgeLen;
-        // 只有在「雲端完全沒有任何資料（含聯絡紀錄）」且「本機有資料」時，才自動補上
-        if(remoteCount === 0 && !remoteHasContactLogs && localCount > 0 && canEdit()){
-          window.__allowDataShrink = false;
-          await saveCloudNow();
-          return;
-        }
-        // 若雲端有聯絡紀錄但本機沒有，先把雲端資料拉下來（不做自動上傳，避免覆蓋掉雲端的聯絡紀錄）
-        if(remoteHasContactLogs && localContactLogsLen === 0 && remoteCount === 0 && localCount > 0 && canEdit()){
-          // 等 applyRemoteData 把聯絡紀錄同步到本機後，再讓使用者決定是否上傳換芯資料
-        }
-        await applyRemoteData(data);
-        window.rtInspectionJobsReady=true;
-        window.SalesRepair?.refreshDispatchDates?.();
-        setSyncStatus(`已同步共用派工表：${currentUser.email}（${roleLabel()}）`, "ok");
-      }else{
-        if(localDataExists() && canEdit()){
-          await saveCloudNow();
-          showToast("✅ 已建立共用派工表");
-        }else{
-          setSyncStatus(`已登入：${currentUser.email}（${roleLabel()}）`, "ok");
-        }
-      }
-    }catch(err){
-      console.error("讀取共用資料失敗", err);
-      setSyncStatus("共用資料讀取失敗", "err");
-    }
-  }, err=>{
-    console.error("Firestore 讀取失敗", err);
-    const isPerm = err && (err.code === "permission-denied" || /permission/i.test(err.message||""));
-    setSyncStatus(isPerm ? `雲端讀取被拒絕（${currentUser.email}）：Firestore 規則未允許此帳號讀取，請聯絡管理員` : "雲端讀取失敗，請檢查 Firestore 規則", "err");
-  });
-
-  // 安全網：每 5 分鐘檢查一次雲端資料；主要同步仍由 onSnapshot 即時監聽
-  if(typeof cloudFallbackPollTimer !== 'undefined' && cloudFallbackPollTimer) clearInterval(cloudFallbackPollTimer);
-  cloudFallbackPollTimer = setInterval(async function(){
-    if(document.hidden || !currentUser || !firebaseDb || savingCloud || isApplyingRemote) return;
-    try{
-      const snap = await ref.get();
-      if(snap.exists) await applyRemoteData(snap.data() || {});
-    }catch(e){ /* 安靜失敗，不打擾使用者，onSnapshot 仍是主要機制 */ }
-  }, 300000);
+      const data=doc.data()||{};
+      if(!data.chunked && !Array.isArray(data.jobs) && !Array.isArray(data.customers))throw Error("共用文件缺少資料");
+      if(await applyRemoteData(data)===false||!current()||dispatchPending()||savingCloud||sharedReadLocked)return;
+      clearTimeout(readNoticeTimer);
+      if(!window.rtInspectionJobsReady){window.rtInspectionJobsReady=true;window.SalesRepair?.refreshDispatchDates?.();}
+      if(!localDirty)setSyncStatus('已同步共用派工表：'+currentUser.email+'（'+roleLabel()+'）', "ok");
+    }catch(err){readError(err);}
+  }
+  // 啟動及重試只讀。缺少主文件或分塊時，不以本機資料自動補寫。
+  cloudUnsubscribe=ref.onSnapshot({includeMetadataChanges:true},receive,readError);
+  if(cloudFallbackPollTimer)clearInterval(cloudFallbackPollTimer);
+  cloudFallbackPollTimer=setInterval(async()=>{
+    if(document.hidden||!current()||!firebaseDb||savingCloud||isApplyingRemote||dispatchPending())return;
+    try{await receive(await ref.get({source:"server"}));}catch(e){if(sharedReadLocked)readError(e);}
+  },300000);
 
   // 監聽「有人正在同步資料」的提示，讓其他登入中的帳號即時看到
   if(activityUnsubscribe) activityUnsubscribe();
@@ -3433,6 +3451,7 @@ function startCloudSync(){
 }
 
 function stopCloudSync(){
+  ++sharedSyncSession; ++cloudReadGeneration; clearTimeout(readNoticeTimer);
   if(cloudUnsubscribe){cloudUnsubscribe();cloudUnsubscribe=null;}
   if(cloudFallbackPollTimer){clearInterval(cloudFallbackPollTimer);cloudFallbackPollTimer=null;}
   if(activityUnsubscribe){activityUnsubscribe();activityUnsubscribe=null;}
@@ -3465,7 +3484,7 @@ function applyRoleUI(){
   document.body.classList.toggle("engineer-lock-mode", currentRole === "viewer");
   // 報修案件的「刪除／清空」按鈕只給管理員看得到、用得到
   document.body.classList.toggle("is-admin", loggedIn && isAdmin());
-  if(currentUser){
+  if(currentUser&&!sharedReadLocked){
     setSyncStatus(`已登入：${currentUser.email}（${roleLabel()}）`, access ? (canEdit()?"ok":"wait") : "err");
   }
   const adminTab=document.getElementById("adminTab");
@@ -3808,6 +3827,7 @@ function saveJobs(){
     clearTimeout(window.cfRefreshTimer);window.cfRefreshTimer=setTimeout(()=>renderCartridgeTable(),50);
   }
   if(typeof renderInstallFollowup==='function'&&document.getElementById('installFollowupPage')?.classList.contains('active'))renderInstallFollowup();
+  if(!isApplyingRemote) ++dispatchRevision;
   localDirty = true;
   lastLocalJobsCount = (jobs||[]).length;
   // localStorage 有 5MB 限制，超過就略過本機快取，只靠 Firestore
@@ -3815,13 +3835,14 @@ function saveJobs(){
     localStorage.setItem(JOBS_KEY, JSON.stringify(jobs));
   }catch(e){
     console.warn("localStorage 已滿，派工資料只存 Firestore（不影響同步）", e.message);
-    try{ localStorage.removeItem(JOBS_KEY); }catch(_){}
+    /* 保留前一份快取 */
   }
   queueCloudSave();
 }
 // 客戶資料依「客戶編號」A-Z 排序（數字也會依大小排，例如 A2 會排在 A10 前面）
+const customerSort=new Intl.Collator('zh-Hant',{numeric:true,sensitivity:'base'});
 function compareCustomerCode(a,b){
-  return String(a||"").localeCompare(String(b||""), 'zh-Hant', {numeric:true, sensitivity:'base'});
+  return customerSort.compare(String(a||""),String(b||""));
 }
 function sortCustomersByCode(){
   customers.sort((a,b)=>compareCustomerCode(a.customerNo, b.customerNo));
@@ -3834,7 +3855,7 @@ function saveCustomers(){
     localStorage.setItem(CUSTOMERS_KEY, JSON.stringify(customers));
   }catch(e){
     console.warn("localStorage 已滿，客戶資料只存 Firestore（不影響同步）", e.message);
-    try{ localStorage.removeItem(CUSTOMERS_KEY); }catch(_){}
+    /* 保留前一份快取 */
   }
   updateCustomerCodeList();
   queueCloudSave();
@@ -4100,7 +4121,7 @@ function addJobFromForm(){
   renderSchedule();
   setTimeout(setupFixedBottomScrollbar, 100);
   setupFixedBottomScrollbar();
-  renderJobList();
+  if(document.getElementById('listPage')?.classList.contains('active'))renderJobList();
   clearDispatchForm();
 
   // 若這筆派工是從「報修管理」的報修單點擊「建立派工」帶入的，儲存後回頭把派工 ID 連結回報修單
@@ -4108,7 +4129,7 @@ function addJobFromForm(){
     try{ afterDispatchSavedForRepairTicket(savedJobId, job); }catch(e){}
   }
 
-  showToast(wasEditing ? "✅ 已更新派工" : "✅ 已新增派工");
+  showToast(wasEditing ? "派工已修改，等待同步" : "派工已新增，等待同步");
 }
 
 let _clearingForm = false;
@@ -5092,8 +5113,15 @@ function dropJobMulti(e,dateStr,engineer,time){
   if(!requireEdit("拖拉派工")){ e.preventDefault(); return; }
   e.preventDefault();
   e.currentTarget.classList.remove("drop-hover");
-  jobs.forEach(j=>{
-    if(j.id===dragId){
+  const draggedId=dragId;
+  dragId=null;
+  const matches=jobs.filter(j=>j.id===draggedId);
+  if(draggedId==null || matches.length!==1 || timeIndex(time)<0){
+    showToast("無法確認派工或時段，尚未移動");
+    return;
+  }
+  const j=matches[0];
+  {
       const oldStart=timeIndex(j.startTime||j.time);
       const oldEnd=timeIndex(j.endTime);
       const duration=(oldStart>=0 && oldEnd>=oldStart) ? (oldEnd-oldStart) : 1;
@@ -5105,11 +5133,10 @@ function dropJobMulti(e,dateStr,engineer,time){
       j.endTime=newEnd;
       j.date=dateStr;
       writeLog("drag",{codeName:j.codeName||j.customerName||"",engineer,date:dateStr,startTime:time,endTime:newEnd});
-    }
-  });
+  }
   saveJobs();
   renderSchedule();
-  renderJobList();
+  if(document.getElementById("listPage")?.classList.contains("active"))renderJobList();
 }
 function deleteJob(id){
   if(!requireEdit("刪除派工")) return;
@@ -5269,6 +5296,7 @@ function syncMachineCodeToCustomer(customerCode, customerName, machineCode){
   return true;
 }
 
+let customerPageIndex=0, customerPageKeyword='';
 function renderCustomers(){
   const searchEl=document.getElementById("customerSearch");
   const kw=(searchEl ? searchEl.value.trim().toLowerCase() : "");
@@ -5287,7 +5315,23 @@ function renderCustomers(){
   if(list.length===0){
     html += `<tr><td colspan="8" style="text-align:center;color:#888;padding:24px;">查無客戶資料</td></tr>`;
   }
-  list.forEach(c=>{
+  const pageSize=150, pageCount=Math.max(1,Math.ceil(list.length/pageSize));
+  const table=document.getElementById("customerTable");
+  if(kw!==customerPageKeyword){customerPageIndex=0;table.parentElement.scrollTop=0;}
+  customerPageKeyword=kw;
+  customerPageIndex=Math.max(0,Math.min(customerPageIndex,pageCount-1));
+  if(countEl&&pageCount>1){
+    const prev=document.createElement('button'),next=document.createElement('button');
+    for(const [btn,dir,label] of [[prev,-1,'上一頁'],[next,1,'下一頁']]){
+      btn.type='button';btn.textContent=label;
+      btn.style.cssText='margin:0 6px;padding:4px 8px;background:#365a7b;color:white;border-radius:5px';
+      btn.disabled=dir===-1?customerPageIndex===0:customerPageIndex===pageCount-1;
+      if(btn.disabled)btn.style.opacity='.45';
+      btn.onclick=()=>{customerPageIndex+=dir;renderCustomers();table.parentElement.scrollTop=0;};
+    }
+    countEl.append(prev,' '+(customerPageIndex+1)+' / '+pageCount+' ',next);
+  }
+  list.slice(customerPageIndex*pageSize,(customerPageIndex+1)*pageSize).forEach(c=>{
     const actionHtml = canEdit()
       ? `<button class="edit" onclick="editCustomer(${c.id})">改</button> <button class="delete" onclick="deleteCustomer(${c.id})">X</button>`
       : `<span style="color:#888;font-size:12px;">僅查看</span>`;
@@ -5403,13 +5447,14 @@ function clearCustomers(){
 }
 function updateCustomerCodeList(){
   const list=document.getElementById("customerCodeList");
-  list.innerHTML="";
+  const options=document.createDocumentFragment();
   customers.forEach(c=>{
     const op=document.createElement("option");
     op.value=c.customerNo||"";
     op.textContent=`${c.customerNo||""} ${c.fullName||c.shortName||c.personName||""}`;
-    list.appendChild(op);
+    options.appendChild(op);
   });
+  list.replaceChildren(options);
 }
 
 function cleanHeader(text){
@@ -5656,7 +5701,7 @@ function importJobsExcel(event){
       const replaceOld = confirm("匯入派工資料：\n\n按「確定」＝清空舊派工後重新匯入\n按「取消」＝保留舊派工並追加匯入");
       if(replaceOld){
         jobs = [];
-        try{ localStorage.removeItem(JOBS_KEY); }catch(_){}
+        /* 保留前一份快取 */
       }
 
       let count=0, skipped=0, holdCount=0;
@@ -7120,9 +7165,10 @@ function syncAllLeaveJobs(){
   // 導致排班表同一格顯示兩張一模一樣的卡片。這裡只保留最後一筆，其餘刪除。
   if(dedupeLeaveJobs()) changed = true;
 
-  if(changed) saveJobs();
+  // 只整理已接收的行事曆，不把載入視為使用者修改。
+  return changed;
 }
-syncAllLeaveJobs();
+// 登入後由 applyRemoteData 整理休假卡，啟動時不依部分快取重建派工。
 
 // 移除 jobs 裡重複的休假／出差卡片：同一個 leaveId，或同工程師＋同日期＋同請假類型
 // 只保留最後一筆（陣列裡較後面、代表較新的一筆），回傳是否有清除任何重複。
@@ -11182,6 +11228,8 @@ window.debugCloudCartridge = async function(){
     if(typeof loadCloudChunks === 'function' && d.chunked){
       var loaded = await loadCloudChunks(d);
       info += '\n── 從雲端分塊實際讀回的資料 ──\n'
+        + '派工（含休假卡）：' + loaded.jobs.length + ' 筆\n'
+        + '客戶：' + loaded.customers.length + ' 筆\n'
         + '實際讀回 cartridgeData 筆數：' + (loaded.cartridgeData ? loaded.cartridgeData.length : 0) + '\n'
         + '實際讀回 contactLogs 客戶數：' + (loaded.contactLogs ? Object.keys(loaded.contactLogs).length : 0) + '\n';
     }
@@ -14507,6 +14555,7 @@ body.ops-shell .header .auth-panel #opsSaveRetry{padding:2px 5px!important;font-
  }
  function restore(pageId,scroll=true){
   if(!allowed())return;ensureAccount();const state=preferences[pageId];if(!state)return;
+  const skipRepeatedRender=['customerPage','listPage'].includes(pageId)&&Object.entries(state.values||{}).every(([id,value])=>byId(id)?.value===value);
   restoring=true;
   try{
    for(const [id,value] of Object.entries(state.values||{})){const node=byId(id);if(node){if(node.tagName==='SELECT'&&![...node.options].some(o=>o.value===value))continue;node.value=value;}}
@@ -14520,7 +14569,7 @@ body.ops-shell .header .auth-panel #opsSaveRetry{padding:2px 5px!important;font-
    if(pageId==='installFollowupPage')window.installFollowupView=state.followup||'all';
    if(pageId==='leavePage')setLeaveWorkspaceView(state.leaveView||'calendar');
    if(pageId==='cartridgePage'&&typeof cartridgeStatusFilter!=='undefined')cartridgeStatusFilter=state.cartridgeStatus||'';
-   renderPage(pageId);
+   if(!skipRepeatedRender)renderPage(pageId);
   }finally{restoring=false;}
   const token=++restoreToken;
   if(scroll)requestAnimationFrame(()=>requestAnimationFrame(()=>{if(token!==restoreToken||activePage()!==pageId)return;window.scrollTo({top:Number(state.scrollY)||0,left:0,behavior:'instant'});for(const [id,pos] of Object.entries(state.scrolls||{})){const node=byId(id)||byId(pageId)?.querySelector('.'+id);if(node){node.scrollLeft=Number(pos.left)||0;node.scrollTop=Number(pos.top)||0;}}}));
@@ -14678,7 +14727,7 @@ function mergeJournal(a,b){const map=new Map();for(const e of [...a,...b])if(e&&
 function record(label,changes,target='jobs'){if(!changes.length||!allowed())return;const event={id:'act-'+Date.now()+'-'+Math.random().toString(36).slice(2,8),at:new Date(lastAuditAt=Math.max(Date.now(),lastAuditAt+1)).toISOString(),actor:currentUser.email||currentUser.uid||'登入使用者',label,target,count:changes.length,changes};if(JSON.stringify(event).length>100000){event.changes=[];event.noUndo='大量變更僅記錄筆數，請使用匯入前備份還原。';}journal=mergeJournal(journal,[event]);pendingJournal.push(event);safeCache(journalKey+':pending',pendingJournal);safeCache(journalKey,journal);flushJournal();return event;}
 async function flushJournal(){if(journalBusy||!pendingJournal.length||!allowed())return;const root=sharedRootRef();if(!root||!firebaseDb){journalError='操作紀錄已存本機，登入雲端後可重試同步。';return;}journalBusy=true;const send=pendingJournal.slice();try{if(typeof firebaseDb.runTransaction!=='function')throw Error('雲端交易尚未就緒');let merged;await firebaseDb.runTransaction(async tx=>{const snap=await tx.get(root);merged=mergeJournal((snap.exists?snap.data()?.opsJournal:[])||[],send);tx.set(root,{opsJournal:merged},{merge:true});});journal=mergeJournal(merged,journal);const ids=new Set(send.map(e=>e.id));pendingJournal=pendingJournal.filter(e=>!ids.has(e.id));safeCache(journalKey+':pending',pendingJournal);journalError='';safeCache(journalKey,journal);}catch(e){journalError='操作紀錄尚未同步，變更已保留於本機。';}finally{journalBusy=false;if($('opsActivityPage')?.classList.contains('active'))renderActivity();if(!journalError&&pendingJournal.length)flushJournal();}}
 const saveJobsBefore=saveJobs;saveJobs=function(){const oldMap=new Map(baseline.map(j=>[String(j.id),j])),newMap=new Map(jobs.map(j=>[String(j.id),j])),changes=[];for(const id of new Set([...oldMap.keys(),...newMap.keys()])){const a=oldMap.get(id),b=newMap.get(id);if(same(a,b))continue;if(!a||!b){changes.push({id,before:a||null,after:b||null});continue;}const keys=[...new Set([...Object.keys(a),...Object.keys(b)])].filter(k=>!same(a[k],b[k])),before={},after={};for(const k of keys){if(a[k]!==undefined)before[k]=clone(a[k]);if(b[k]!==undefined)after[k]=clone(b[k]);}changes.push({id,keys,before,after});}baseline=clone(jobs);const result=saveJobsBefore.apply(this,arguments);record(window.opsAuditAction||'更新派工／回訪',changes);return result;};
-const remoteBefore=applyRemoteData;applyRemoteData=async function(data){const result=await remoteBefore.apply(this,arguments);baseline=clone(jobs);if(Array.isArray(data?.opsJournal)){journal=mergeJournal(data.opsJournal,journal);safeCache(journalKey,journal);}return result;};
+const remoteBefore=applyRemoteData;applyRemoteData=async function(data){const result=await remoteBefore.apply(this,arguments);if(result!==false)baseline=clone(jobs);if(Array.isArray(data?.opsJournal)){journal=mergeJournal(data.opsJournal,journal);safeCache(journalKey,journal);}return result;};
 function currentTarget(e,id){return e.target==='archive'?installFollowupArchive[id]:jobs.find(j=>String(j.id)===String(id));}
 function compatible(e,c){const now=currentTarget(e,c.id);if(c.after===null)return !now;if(!now)return false;return c.keys?c.keys.every(k=>same(now[k],c.after[k])):same(now,c.after);}
 const fieldLabels={engineer:'工程人員',date:'派工日期',time:'預約時間',startTime:'開始時間',endTime:'結束時間',orderNo:'訂單單號',customerCode:'客編',customerName:'客名',codeName:'客編／客名',phone:'電話',city:'縣市',district:'區域',address:'地址',workItem:'施工項目',workContent:'施工內容',amount:'金額',payment:'付款方式',isHold:'暫押',holdReason:'暫押原因',machineModel:'機型',model:'機型',workflowStatus:'案件進度',cancelled:'取消',cancelReason:'取消原因',statusList:'處理標記',status:'處理狀態',installFollowupCompleted:'已回訪',installFollowupDate:'回訪日期',installFollowupNote:'回訪備註',installFollowupClosed:'已結案',installFollowupContactStatus:'聯絡進度',installFollowupNextDate:'下次回訪日期'};
@@ -14964,7 +15013,7 @@ $('salesRepairImport').onclick=()=>$('salesRepairImportFile').click();$('salesRe
 
 const previous=window.showPage;window.showPage=function(id){if(id==='salesRepairPage'&&!allowed())return;const result=previous.apply(this,arguments);nav.classList.toggle('active',id==='salesRepairPage');if(id==='salesRepairPage'){startOutsourceSync();startOtherDispatchSync();render();}return result;};
 const dispatchSaveBefore=window.saveJobs;if(typeof dispatchSaveBefore==='function')window.saveJobs=async function(){const result=await dispatchSaveBefore.apply(this,arguments);refreshDispatchDates();return result;};
-const dispatchRemoteBefore=window.applyRemoteData;if(typeof dispatchRemoteBefore==='function')window.applyRemoteData=async function(){const result=await dispatchRemoteBefore.apply(this,arguments);refreshDispatchDates();return result;};
+const dispatchRemoteBefore=window.applyRemoteData;if(typeof dispatchRemoteBefore==='function')window.applyRemoteData=async function(){const result=await dispatchRemoteBefore.apply(this,arguments);if(result!==false)refreshDispatchDates();return result;};
 $('salesRepairRows').addEventListener('focusout',()=>{if(dispatchRefreshPending)setTimeout(refreshDispatchDates,0);});
 setInterval(connect,1500);setInterval(()=>{if(!document.hidden&&host.classList.contains('active'))refreshDispatchDates();},15000);setInterval(()=>{if(!document.hidden&&host.classList.contains('active'))refreshSales();},300000);new MutationObserver(connect).observe(document.body,{attributes:true,attributeFilter:['class']});connect();render();
 })();
